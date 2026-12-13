@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+APPIMAGE="$HOME/.local/share/vrc-fbt/SlimeVR.AppImage"
+if [ ! -x "$APPIMAGE" ]; then
+  echo "SlimeVR AppImage not found at $APPIMAGE. Run: fbt install" >&2
+  exit 1
+fi
+exec "$APPIMAGE" "$@"

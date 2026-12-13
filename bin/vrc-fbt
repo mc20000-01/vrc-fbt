@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_SELF="$HOME/.local/share/vrc-fbt/self-installer.sh"
+APP="$HOME/.local/share/vrc-fbt"
+CFG="$HOME/.config/vrc-fbt/ip"
+
+resolve_ip() {
+  local explicit_ip="${1:-}"
+  if [ -n "$explicit_ip" ]; then
+    printf '%s' "$explicit_ip" > "$CFG"
+    printf '%s' "$explicit_ip"
+    return 0
+  fi
+  if [ -f "$CFG" ] && [ -s "$CFG" ]; then
+    cat "$CFG"
+    return 0
+  fi
+  read -rp "Quest IP (Quick Settings > Wi-Fi > network > scroll down): " new_ip
+  printf '%s' "$new_ip" > "$CFG"
+  printf '%s' "$new_ip"
+}
+
+cmd="${1:-run}"
+case "$cmd" in
+  install|update)
+    if [ ! -f "$SCRIPT_SELF" ]; then
+      echo "Installer bundle missing at $SCRIPT_SELF. Re-run the original bootstrap script once." >&2
+      exit 1
+    fi
+    bash "$SCRIPT_SELF" "$cmd"
+    ;;
+  fake)
+    shift
+    maybe_ip=""
+    if [ "${1:-}" != "" ] && [[ "${1:-}" != -* ]]; then
+      maybe_ip="$1"; shift
+    fi
+    IP="$(resolve_ip "$maybe_ip")"
+    exec "$APP/venv/bin/python" "$APP/fbt.py" "$IP" --fake "$@"
+    ;;
+  cam)
+    shift
+    maybe_ip=""
+    if [ "${1:-}" != "" ] && [[ "${1:-}" != -* ]]; then
+      maybe_ip="$1"; shift
+    fi
+    IP="$(resolve_ip "$maybe_ip")"
+    exec "$APP/venv/bin/python" "$APP/fbt.py" "$IP" "$@"
+    ;;
+  *)
+    maybe_ip=""
+    if [ "${1:-}" != "" ] && [[ "${1:-}" != -* ]]; then
+      maybe_ip="$1"; shift
+    fi
+    IP="$(resolve_ip "$maybe_ip")"
+    exec "$APP/venv/bin/python" "$APP/fbt.py" "$IP" "$@"
+    ;;
+esac
