@@ -93,12 +93,40 @@ SDEOF
   return 1
 }
 
+download_models() {
+  local dir="$APP/models"
+  mkdir -p "$dir"
+  local model url target tmp
+  for model in lite full; do
+    target="$dir/pose_landmarker_${model}.task"
+    if [ -s "$target" ] && [ "$(stat -c%s "$target" 2>/dev/null || echo 0)" -gt 1000000 ]; then
+      continue
+    fi
+    url="https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_${model}/float16/latest/pose_landmarker_${model}.task"
+    tmp="${target}.tmp"
+    echo "Downloading pose model ${model}..."
+    if command -v curl >/dev/null 2>&1; then
+      curl -fL --progress-bar "$url" -o "$tmp" && mv "$tmp" "$target" || rm -f "$tmp"
+    elif command -v python3 >/dev/null 2>&1; then
+      python3 - "$url" "$tmp" <<'DL_PYEOF' && mv "$tmp" "$target" || rm -f "$tmp"
+import sys, urllib.request
+with urllib.request.urlopen(sys.argv[1], timeout=60) as r, open(sys.argv[2], "wb") as f:
+    f.write(r.read())
+DL_PYEOF
+    fi
+  done
+}
+
 write_tracker_script() {
   cat > "$APP/fbt.py" <<'PYEOF'
 import argparse
 import math
 import sys
+import threading
 import time
+import urllib.request
+from pathlib import Path
+
 import cv2
 import numpy as np
 import mediapipe as mp
@@ -127,6 +155,14 @@ ROT_CODES = {
     3: cv2.ROTATE_90_COUNTERCLOCKWISE,
 }
 
+POSE_CONNECTIONS = list(mp.solutions.pose.POSE_CONNECTIONS)
+
+MODEL_URLS = {
+    "lite": "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task",
+    "full": "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task",
+    "heavy": "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_heavy/float16/latest/pose_landmarker_heavy.task",
+}
+
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="VRChat 8-point + Head OSC tracker streamer")
@@ -153,6 +189,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--height", type=float, default=1.70, help="Your real height in meters (default: 1.70)")
     p.add_argument("--smooth", type=float, default=0.5, help="Smoothing factor 0.0..0.9 (default: 0.5)")
     p.add_argument("--no-preview", action="store_true", help="Disable OpenCV preview window (camera mode)")
+    p.add_argument("--model", choices=["lite", "full", "heavy"], default="full",
+                   help="Pose model size: lite is fastest, full is the default and more accurate, "
+                        "heavy is slowest (default: full)")
+    p.add_argument("--delegate", choices=["auto", "cpu", "gpu"], default="auto",
+                   help="Inference device. auto = GPU for one camera, CPU threads for multiple "
+                        "cameras (default: auto). Falls back to CPU if GPU fails.")
+    p.add_argument("--cap-width", type=int, default=640,
+                   help="Requested camera capture width (default: 640; 0 = camera default)")
+    p.add_argument("--cap-height", type=int, default=480,
+                   help="Requested camera capture height (default: 480; 0 = camera default)")
+    p.add_argument("--preview-fps", type=float, default=15.0,
+                   help="Preview window refresh rate (default: 15; 0 = every frame)")
     p.add_argument("--auto-match", action=argparse.BooleanOptionalAction, default=True,
                    help="Probe first frame of each cam and letterbox/crop everything to the "
                         "largest native resolution (default: on; disable with --no-auto-match)")
@@ -301,14 +349,81 @@ def fit_to_box(frame, target_w: int, target_h: int, mode: str = "letterbox"):
     return canvas
 
 
+def draw_pose(img, xy: np.ndarray, vis: np.ndarray) -> None:
+    """Draw pose landmarks directly on `img` (xy is normalized 0..1)."""
+    h, w = img.shape[:2]
+    px = np.column_stack((xy[:, 0] * w, xy[:, 1] * h)).astype(np.int32)
+    for a, b in POSE_CONNECTIONS:
+        if vis[a] > 0.3 and vis[b] > 0.3:
+            cv2.line(img, (int(px[a, 0]), int(px[a, 1])),
+                     (int(px[b, 0]), int(px[b, 1])), (0, 255, 0), 1)
+    for i in range(len(px)):
+        if vis[i] > 0.3:
+            cv2.circle(img, (int(px[i, 0]), int(px[i, 1])), 2, (0, 0, 255), -1)
+
+
+def ensure_model(name: str) -> str:
+    """Return path to the Tasks pose model, downloading it on first use."""
+    base = Path(__file__).resolve().parent / "models"
+    base.mkdir(parents=True, exist_ok=True)
+    path = base / f"pose_landmarker_{name}.task"
+    if path.is_file() and path.stat().st_size > 1_000_000:
+        return str(path)
+    url = MODEL_URLS[name]
+    print(f"[model] downloading pose_landmarker_{name}.task ...")
+    tmp = path.with_suffix(".task.tmp")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "vrc-fbt"})
+        with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as f:
+            while True:
+                chunk = resp.read(1 << 16)
+                if not chunk:
+                    break
+                f.write(chunk)
+        if tmp.stat().st_size < 1_000_000:
+            raise RuntimeError("download too small")
+        tmp.replace(path)
+    except Exception as exc:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise RuntimeError(
+            f"Could not get pose model '{name}' ({exc}). "
+            f"Run install-fbt.sh or place it at {path}"
+        ) from exc
+    return str(path)
+
+
+def make_landmarker(model_path: str, delegate_name: str):
+    from mediapipe.tasks import python as mp_tasks
+    from mediapipe.tasks.python import vision
+
+    delegate = (mp_tasks.BaseOptions.Delegate.GPU if delegate_name.upper() == "GPU"
+                else mp_tasks.BaseOptions.Delegate.CPU)
+    options = vision.PoseLandmarkerOptions(
+        base_options=mp_tasks.BaseOptions(model_asset_path=model_path, delegate=delegate),
+        running_mode=vision.RunningMode.VIDEO,
+        num_poses=1,
+        min_pose_detection_confidence=0.5,
+        min_pose_presence_confidence=0.5,
+        min_tracking_confidence=0.5,
+    )
+    return vision.PoseLandmarker.create_from_options(options)
+
+
 def extract(res):
-    """MediaPipe result -> (points (33,3), visibility (33,)) or None."""
-    if not res.pose_world_landmarks:
+    """MediaPipe Tasks result -> (world pts (33,3), visibility (33,), xy (33,2)) or None."""
+    wl = getattr(res, "pose_world_landmarks", None)
+    nl = getattr(res, "pose_landmarks", None)
+    if not wl or not wl[0] or not nl or not nl[0]:
         return None
-    lm = res.pose_world_landmarks.landmark
-    pts = np.array([[l.x, l.y, l.z] for l in lm], dtype=np.float64)
-    vis = np.array([l.visibility for l in lm], dtype=np.float64)
-    return pts, vis
+    w = wl[0]
+    n = nl[0]
+    pts = np.array([[l.x, l.y, l.z] for l in w], dtype=np.float64)
+    vis = np.array([l.visibility for l in w], dtype=np.float64)
+    xy = np.array([[l.x, l.y] for l in n], dtype=np.float64)
+    return pts, vis, xy
 
 
 def kabsch(a: np.ndarray, b: np.ndarray):
@@ -332,24 +447,57 @@ def common_mask(ref_vis: np.ndarray, vis: np.ndarray) -> np.ndarray:
     return (ref_vis[KEY] > VIS_MIN) & (vis[KEY] > VIS_MIN)
 
 
+class LatestFrame:
+    """One-slot frame handoff: capture overwrites, inference always gets newest."""
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.frame = None
+        self.seq = 0
+        self.closed = False
+
+    def put(self, frame) -> None:
+        with self.cond:
+            self.frame = frame
+            self.seq += 1
+            self.cond.notify()
+
+    def close(self) -> None:
+        with self.cond:
+            self.closed = True
+            self.cond.notify_all()
+
+    def get(self, after_seq: int):
+        with self.cond:
+            while not self.closed and self.seq == after_seq:
+                self.cond.wait(timeout=0.5)
+            if self.seq == after_seq:
+                return None, self.seq
+            return self.frame, self.seq
+
+
 def send_camera_loop(client: SimpleUDPClient, args: argparse.Namespace, active_ids: list[int], send_head: bool) -> None:
     cam_specs = _parse_cams(args)
     if not cam_specs:
         raise RuntimeError("No cameras specified via --cam/--cams")
     spec_rots = _parse_rots(args.rot, len(cam_specs))
+    model_path = ensure_model(args.model)
 
     caps: list[cv2.VideoCapture] = []
-    poses: list = []
     opened_specs: list = []
     rot_list: list[int] = []
     native_sizes: list[tuple[int, int]] = []
+    probe_frames: list = []
     for i, spec in enumerate(cam_specs):
         cap = cv2.VideoCapture(spec)
         if not cap.isOpened():
             print(f"[warn] camera {spec} failed to open; skipping", file=sys.stderr)
             continue
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        if args.cap_width > 0:
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.cap_width)
+        if args.cap_height > 0:
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.cap_height)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         rot = spec_rots[i]
         probe = None
         for _ in range(5):
@@ -361,15 +509,11 @@ def send_camera_loop(client: SimpleUDPClient, args: argparse.Namespace, active_i
         caps.append(cap)
         opened_specs.append(spec)
         rot_list.append(rot)
-        poses.append(mp.solutions.pose.Pose(
-            model_complexity=1,
-            smooth_landmarks=True,
-            min_detection_confidence=0.5,
-            min_tracking_confidence=0.5,
-        ))
+        probe_frames.append(probe)
     if not caps:
         raise RuntimeError("Could not open any cameras")
 
+    n = len(caps)
     if any(rot_list):
         print("[rot] " + ", ".join(f"cam {k + 1}: {r * 90} deg" for k, r in enumerate(rot_list)))
 
@@ -386,15 +530,133 @@ def send_camera_loop(client: SimpleUDPClient, args: argparse.Namespace, active_i
               f"({len(native_sizes)} cams probed)")
     resize_target_w = args.preview_width if args.preview_width else 960
 
+    # auto = GPU for one camera; CPU threads for multi-camera (shared Intel GPU serializes).
+    if args.delegate == "auto":
+        use_gpu = (n == 1)
+    else:
+        use_gpu = (args.delegate == "gpu")
+
+    landmarkers = []
+    for k in range(n):
+        lm = None
+        actual_gpu = False
+        if use_gpu:
+            try:
+                lm = make_landmarker(model_path, "GPU")
+                actual_gpu = True
+            except Exception as exc:
+                print(f"[warn] GPU delegate failed ({exc}); falling back to CPU", file=sys.stderr)
+                use_gpu = False
+        if lm is None:
+            lm = make_landmarker(model_path, "CPU")
+        landmarkers.append({"lm": lm, "gpu": actual_gpu, "model": model_path})
+
+    actual = "GPU" if any(x["gpu"] for x in landmarkers) else "CPU"
+    print(f"[pose] model={args.model} delegate={actual} (requested {args.delegate})")
+
     L = mp.solutions.pose.PoseLandmark
     prev: dict[str, list[float]] = {}
     hip_offset_y = args.height * 0.53
-    n = len(caps)
 
     # Per-camera transform into camera 1's world frame: p1 = R_k @ p_k + t_k
     R_list = [np.eye(3) for _ in range(n)]
     t_list = [np.zeros(3) for _ in range(n)]
-    state = {"syncing": n > 1 and args.sync_frames > 0, "samples": []}
+    state = {"syncing": n > 1 and args.sync_frames > 0, "samples": [], "status": ""}
+
+    stop_evt = threading.Event()
+    frames_q = [LatestFrame() for _ in range(n)]
+    for q, probe in zip(frames_q, probe_frames):
+        if probe is not None:
+            q.put(cv2.flip(probe, 1))
+
+    cam_data = [{
+        "lock": threading.Lock(),
+        "seq": 0,
+        "frame": None,
+        "result": None,
+        "xy": None,
+        "cap_done": False,
+        "done": False,
+    } for _ in range(n)]
+
+    def capture_loop(cap, rot, q, cam) -> None:
+        try:
+            while not stop_evt.is_set():
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    break
+                frame = apply_rot(frame, rot)
+                frame = cv2.flip(frame, 1)
+                q.put(frame)
+        finally:
+            q.close()
+            with cam["lock"]:
+                cam["cap_done"] = True
+
+    def worker_loop(q, entry, cam, idx) -> None:
+        lm = entry["lm"]
+        use_gpu_local = entry["gpu"]
+        last_seq = 0
+        last_ts = 0
+        try:
+            while not stop_evt.is_set():
+                frame, seq = q.get(last_seq)
+                if frame is None:
+                    break
+                last_seq = seq
+                ts = int(time.monotonic() * 1000)
+                if ts <= last_ts:
+                    ts = last_ts + 1
+                last_ts = ts
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                try:
+                    res = lm.detect_for_video(mp_img, ts)
+                except Exception as exc:
+                    if use_gpu_local:
+                        print(f"[warn] cam {idx + 1} GPU inference failed ({exc}); retrying on CPU",
+                              file=sys.stderr)
+                        try:
+                            lm.close()
+                        except Exception:
+                            pass
+                        try:
+                            lm = make_landmarker(entry["model"], "CPU")
+                        except Exception as exc2:
+                            print(f"[error] cam {idx + 1}: {exc2}", file=sys.stderr)
+                            break
+                        use_gpu_local = False
+                        try:
+                            res = lm.detect_for_video(mp_img, ts)
+                        except Exception as exc2:
+                            print(f"[error] cam {idx + 1}: {exc2}", file=sys.stderr)
+                            break
+                    else:
+                        print(f"[error] cam {idx + 1}: {exc}", file=sys.stderr)
+                        break
+                ex = extract(res)
+                with cam["lock"]:
+                    cam["seq"] = seq
+                    cam["frame"] = frame
+                    cam["result"] = ex[:2] if ex is not None else None
+                    cam["xy"] = ex[2] if ex is not None else None
+        finally:
+            try:
+                lm.close()
+            except Exception:
+                pass
+            with cam["lock"]:
+                cam["done"] = True
+
+    threads: list[threading.Thread] = []
+    for k in range(n):
+        ct = threading.Thread(target=capture_loop,
+                              args=(caps[k], rot_list[k], frames_q[k], cam_data[k]), daemon=True)
+        wt = threading.Thread(target=worker_loop,
+                              args=(frames_q[k], landmarkers[k], cam_data[k], k), daemon=True)
+        ct.start()
+        wt.start()
+        threads.extend((ct, wt))
 
     def smooth(k: str, v: list[float]) -> list[float]:
         o = prev.get(k)
@@ -409,6 +671,7 @@ def send_camera_loop(client: SimpleUDPClient, args: argparse.Namespace, active_i
             t_list[k] = np.zeros(3)
         state["samples"] = []
         state["syncing"] = True
+        state["status"] = f"syncing cams 0/{args.sync_frames} - stand still"
         print(f"[sync] stand still, fully visible to all {n} cameras...")
 
     def enough_common(results) -> bool:
@@ -511,26 +774,40 @@ def send_camera_loop(client: SimpleUDPClient, args: argparse.Namespace, active_i
         dz = -(pts[L.RIGHT_SHOULDER][2] - pts[L.LEFT_SHOULDER][2])
         return math.degrees(math.atan2(-dz, max(abs(dx), 1e-4)))
 
-    def build_preview(frames_res, target_w, border, border_color, mw, mh, mode):
+    def read_snaps():
+        snaps = []
+        for cam in cam_data:
+            with cam["lock"]:
+                snaps.append({
+                    "seq": cam["seq"],
+                    "frame": cam["frame"],
+                    "result": cam["result"],
+                    "xy": cam["xy"],
+                    "cap_done": cam["cap_done"],
+                    "done": cam["done"],
+                })
+        return snaps
+
+    def build_preview(snaps, target_w, border, border_color, mw, mh, mode):
         strips = []
-        for frame, res in frames_res:
+        for snap in snaps:
+            frame = snap["frame"]
             if frame is None:
                 continue
-            disp = frame.copy()
-            if res is not None and res.pose_landmarks:
-                mp.solutions.drawing_utils.draw_landmarks(
-                    disp, res.pose_landmarks, mp.solutions.pose.POSE_CONNECTIONS
-                )
             if mw and mh:
-                disp = fit_to_box(disp, mw, mh, mode)
+                disp = fit_to_box(frame, mw, mh, mode)
                 if disp is None:
                     continue
             else:
-                h, w = disp.shape[:2]
+                h, w = frame.shape[:2]
                 if w <= 0 or h <= 0:
                     continue
                 new_h = max(1, int(h * target_w / w))
-                disp = cv2.resize(disp, (target_w, new_h))
+                disp = cv2.resize(frame, (target_w, new_h))
+            if snap["xy"] is not None and snap["result"] is not None:
+                if disp is frame:
+                    disp = frame.copy()
+                draw_pose(disp, snap["xy"], snap["result"][1])
             if border > 0:
                 disp = cv2.copyMakeBorder(
                     disp, border, border, border, border,
@@ -546,79 +823,83 @@ def send_camera_loop(client: SimpleUDPClient, args: argparse.Namespace, active_i
           f"{' + head' if send_head else ''} -> {args.ip}:{args.port}"
           f"  (press 'q' to quit{', c to re-sync cams' if n > 1 else ''})")
     if state["syncing"]:
+        state["status"] = f"syncing cams 0/{args.sync_frames} - stand still"
         print(f"[sync] stand still, fully visible to all {n} cameras "
               f"({args.sync_frames} frames)...")
 
+    preview_interval = (1.0 / args.preview_fps) if args.preview_fps > 0 else 0.0
+    last_preview = 0.0
+    last_seqs = [0] * n
     try:
         while True:
-            results: list = []
-            frames_res: list[tuple] = []
-            any_frame = False
-
-            for cap, pose, rot in zip(caps, poses, rot_list):
-                ok, frame = cap.read()
-                if not ok:
-                    results.append(None)
-                    continue
-                any_frame = True
-                frame = apply_rot(frame, rot)
-                frame = cv2.flip(frame, 1)
-                res = pose.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-                frames_res.append((frame, res))
-                results.append(extract(res))
-
-            if not any_frame:
+            snaps = read_snaps()
+            if all(s["done"] and s["cap_done"] for s in snaps):
                 break
 
-            status = ""
-            if state["syncing"]:
-                if all(r is not None for r in results) and enough_common(results):
-                    state["samples"].append(results)
-                status = f"syncing cams {len(state['samples'])}/{args.sync_frames} - stand still"
-                if len(state["samples"]) >= args.sync_frames:
-                    finish_sync(state["samples"])
-                    state["syncing"] = False
-                    state["samples"] = []
-                    status = ""
-            else:
-                pts = merge(results)
-                if pts is not None:
-                    fr = body_frame(pts)
-                    if fr is not None:
-                        yaw = cam_yaw(pts)
-                        trackers = {}
-                        for idx in active_ids:
-                            p = landmark_world(pts, idx)
-                            if p is None:
-                                continue
-                            loc = to_local(p, fr)
-                            vrc = [float(loc[0]), float(loc[1]) + hip_offset_y, float(loc[2])]
-                            trackers[idx] = (smooth(f"t{idx}", vrc), [0.0, yaw, 0.0])
-                        head = None
-                        if send_head:
-                            loc = to_local(head_world(pts), fr)
-                            vrc = [float(loc[0]), float(loc[1]) + hip_offset_y, float(loc[2])]
-                            head = (smooth("head", vrc), [0.0, yaw, 0.0])
-                        send_frame(client, trackers, head, active_ids)
+            seqs = [s["seq"] for s in snaps]
+            if any(seqs[k] != last_seqs[k] for k in range(n)):
+                last_seqs = seqs
+                results = [s["result"] for s in snaps]
+                if state["syncing"]:
+                    if all(r is not None for r in results) and enough_common(results):
+                        state["samples"].append(results)
+                    state["status"] = (
+                        f"syncing cams {len(state['samples'])}/{args.sync_frames} - stand still"
+                    )
+                    if len(state["samples"]) >= args.sync_frames:
+                        finish_sync(state["samples"])
+                        state["syncing"] = False
+                        state["samples"] = []
+                        state["status"] = ""
+                else:
+                    pts = merge(results)
+                    if pts is not None:
+                        fr = body_frame(pts)
+                        if fr is not None:
+                            yaw = cam_yaw(pts)
+                            trackers = {}
+                            for idx in active_ids:
+                                p = landmark_world(pts, idx)
+                                if p is None:
+                                    continue
+                                loc = to_local(p, fr)
+                                vrc = [float(loc[0]), float(loc[1]) + hip_offset_y, float(loc[2])]
+                                trackers[idx] = (smooth(f"t{idx}", vrc), [0.0, yaw, 0.0])
+                            head = None
+                            if send_head:
+                                loc = to_local(head_world(pts), fr)
+                                vrc = [float(loc[0]), float(loc[1]) + hip_offset_y, float(loc[2])]
+                                head = (smooth("head", vrc), [0.0, yaw, 0.0])
+                            send_frame(client, trackers, head, active_ids)
 
             if not args.no_preview:
-                img = build_preview(frames_res, resize_target_w, args.border,
-                                    border_bgr, match_w, match_h, args.auto_match_mode)
-                if img is not None:
-                    if status:
-                        cv2.putText(img, status, (10, 30), cv2.FONT_HERSHEY_SIMPLEX,
-                                    0.8, (0, 255, 255), 2)
-                    cv2.imshow("vrc-fbt", img)
+                now = time.monotonic()
+                if now - last_preview >= preview_interval:
+                    img = build_preview(snaps, resize_target_w, args.border,
+                                        border_bgr, match_w, match_h, args.auto_match_mode)
+                    if img is not None:
+                        if state["status"]:
+                            cv2.putText(img, state["status"], (10, 30), cv2.FONT_HERSHEY_SIMPLEX,
+                                        0.8, (0, 255, 255), 2)
+                        cv2.imshow("vrc-fbt", img)
                     key = cv2.waitKey(1) & 0xFF
+                    last_preview = now
                     if key == ord("q"):
                         break
                     if key == ord("c") and n > 1:
                         reset_sync()
+                else:
+                    time.sleep(0.001)
+            else:
+                time.sleep(0.001)
     finally:
+        stop_evt.set()
+        for q in frames_q:
+            q.close()
         for cap in caps:
             cap.release()
-        for p in poses:
-            p.close()
+        for t in threads:
+            t.join(timeout=1.0)
         cv2.destroyAllWindows()
 
 
@@ -728,6 +1009,7 @@ main() {
 
   setup_venv
   write_tracker_script
+  download_models
   write_launcher
   write_desktop_entry
   install_or_update_slimevr "$action"
@@ -738,6 +1020,7 @@ main() {
   echo "  Stream cam OSC single camera:    fbt cam [QUEST_IP] --cam 0 [--rot 1]"
   echo "  Stream cam OSC multi-cam merge:  fbt cam [QUEST_IP] --cams 0,1,2 [--rot 2,4,1] [--sync-frames 10]"
   echo "  --rot per cam: 1=90 cw, 2=180, 3=270, 4=none (same order as the cams)"
+  echo "  Speed/GPU: --model lite|full|heavy, --delegate auto|cpu|gpu, --preview-fps 15, --cap-width 640 --cap-height 480"
   echo "  Multi-cam: stand still in view of all cams at start; press 'c' in the preview to re-sync"
   echo "  Launch SlimeVR Server:           slimevr-server"
   echo "  Update SlimeVR & script:         fbt update"
